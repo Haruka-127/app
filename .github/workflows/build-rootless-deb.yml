@@ -1,0 +1,106 @@
+name: Build Rootless DEB
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    env:
+      THEOS: ${{ github.workspace }}/theos
+      BUILD_DIR: ${{ github.workspace }}/ffmpeg-build
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          path: main
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: |
+          brew install make dpkg ldid
+          echo "$(brew --prefix make)/libexec/gnubin" >> "$GITHUB_PATH"
+
+      - name: Checkout Theos
+        uses: actions/checkout@v6
+        with:
+          repository: theos/theos
+          ref: master
+          path: theos
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Cache iOS 26.5 SDK
+        id: sdk-26
+        uses: actions/cache@v6
+        with:
+          path: theos/sdks/iPhoneOS26.5.sdk
+          key: iOS-26.5-SDK-v2
+
+      - name: Cache iOS 16.5 SDK
+        id: sdk-16
+        uses: actions/cache@v6
+        with:
+          path: theos/sdks/iPhoneOS16.5.sdk
+          key: iOS-16.5-SDK-v2
+
+      - name: Download missing iOS SDKs
+        if: steps.sdk-26.outputs.cache-hit != 'true' || steps.sdk-16.outputs.cache-hit != 'true'
+        run: |
+          git clone --no-checkout --depth=1 --filter=tree:0 https://github.com/xybp888/iOS-SDKs ios-sdks
+          git -C ios-sdks sparse-checkout set --no-cone /iPhoneOS26.5.sdk/ /iPhoneOS16.5.sdk/
+          git -C ios-sdks checkout
+          mkdir -p "$THEOS/sdks"
+          for version in 26.5 16.5; do
+            if [[ ! -d "$THEOS/sdks/iPhoneOS${version}.sdk" ]]; then
+              mv "ios-sdks/iPhoneOS${version}.sdk" "$THEOS/sdks/"
+            fi
+          done
+
+      - name: Compute ffmpeg cache key
+        id: ffmpeg-key
+        working-directory: main
+        run: |
+          sdk_version=$(xcrun --sdk iphoneos --show-sdk-version)
+          ffmpeg_revision=$(git rev-parse --short HEAD:deps/ffmpeg-kit-next/upstream)
+          echo "key=ffmpeg-stack-sdk${sdk_version}-${ffmpeg_revision}-${{ hashFiles('main/deps/ffmpeg-kit-next/build-ffmpeg.sh') }}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache ffmpeg stack
+        uses: actions/cache@v6
+        with:
+          path: |
+            ffmpeg-build
+            main/deps/ffmpeg-kit-next/build
+          key: ${{ steps.ffmpeg-key.outputs.key }}
+
+      - name: Build rootless package
+        working-directory: main
+        run: ./build.sh --rootless
+
+      - name: Verify rootless DEB
+        working-directory: main
+        run: |
+          shopt -s nullglob
+          packages=(packages/*.deb)
+          if (( ${#packages[@]} != 1 )); then
+            echo "::error::Expected exactly one DEB, found ${#packages[@]}"
+            exit 1
+          fi
+          architecture=$(dpkg-deb --field "${packages[0]}" Architecture)
+          if [[ "$architecture" != iphoneos-arm64 ]]; then
+            echo "::error::Expected rootless architecture iphoneos-arm64, got $architecture"
+            exit 1
+          fi
+
+      - name: Upload rootless DEB
+        uses: actions/upload-artifact@v7
+        with:
+          path: main/packages/*.deb
+          archive: false
+          if-no-files-found: error
