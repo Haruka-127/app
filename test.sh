@@ -35,3 +35,7 @@ xcrun --sdk macosx clang -fobjc-arc -fblocks -Isrc \
 xcrun --sdk macosx clang -Isrc -framework CoreGraphics \
     tests/TimelineLayoutTests.c -o "$TEST_DIR/TimelineLayoutTests"
 "$TEST_DIR/TimelineLayoutTests"
+
+xcrun --sdk macosx clang -fobjc-arc -Isrc -framework Foundation -framework JavaScriptCore \
+    tests/WebLoginScannerTests.m -o "$TEST_DIR/WebLoginScannerTests"
+"$TEST_DIR/WebLoginScannerTests"

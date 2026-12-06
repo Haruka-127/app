@@ -2,46 +2,12 @@
 #import <WebKit/WebKit.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
+#import "WebLoginScanner.h"
 #import "Core/BHTBundle.h"
 #import "Hooks/WebCreateTweet/WebCreateTweet.h"
 
 static NSString* const kWebLoginUserAgent =
     @"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36";
-
-// uid comes from the same site's native cookie snapshot.
-static NSString* const kWebLoginScannerJS =
-    @"const validHandle = value => typeof value === 'string' && /^[a-zA-Z0-9_]{1,15}$/.test(value);"
-     "const state = window.__INITIAL_STATE__;"
-     "const user = state?.entities?.users?.entities?.[uid];"
-     "if (validHandle(user?.screen_name)) return user.screen_name;"
-     "const visited = new Set();"
-     "for (const element of [document.querySelector('main'), document.querySelector('article'), document]) {"
-     "  if (!element) continue;"
-     "  for (const key of Object.keys(element)) {"
-     "    if (!/^__react(?:Fiber|Container)\\$/.test(key)) continue;"
-     "    let fiber = element[key];"
-     "    while (fiber?.return) fiber = fiber.return;"
-     "    const root = fiber?.stateNode?.current;"
-     "    if (!root) continue;"
-     "    const pending = [root];"
-     "    while (pending.length) {"
-     "      const node = pending.pop();"
-     "      if (visited.has(node)) continue;"
-     "      visited.add(node);"
-     "      for (const router of [node.memoizedProps?.router, node.memoizedProps?.value]) {"
-     "        const context = router?.options?.context;"
-     "        if (typeof router?.navigate !== 'function' || String(context?.viewerId) !== uid) continue;"
-     "        if (validHandle(context.viewerScreenName)) return context.viewerScreenName;"
-     "      }"
-     "      if (node.sibling) pending.push(node.sibling);"
-     "      if (node.child) pending.push(node.child);"
-     "    }"
-     "  }"
-     "}"
-     "if (!allowLegacyProfile) return null;"
-     "const profile = document.querySelector('a[data-testid=\"AppTabBar_Profile_Link\"]');"
-     "const handle = /^\\/([a-zA-Z0-9_]{1,15})\\/?$/.exec(profile?.getAttribute('href') ?? '')?.[1];"
-     "return handle ?? null;";
 
 static NSString* loginSiteForHost(NSString* host) {
     NSString* domain = host.lowercaseString;
@@ -360,13 +326,15 @@ static id accountWithUsernameAndUserID(Class accountClass, NSString* username,
         }
 
         WKWebView* webView = self.webView;
-        NSString* pageSite = loginSiteForHost(webView.URL.host);
+        NSURL* pageURL = webView.URL;
+        NSString* pageSite = loginSiteForHost(pageURL.host);
         if (!pageSite) {
             [self completeSessionCheckWithMessageKey:@"WEB_LOGIN_SESSION_NOT_READY_MESSAGE"];
             return;
         }
         NSString* otherSite = [pageSite isEqualToString:@"x.com"] ? @"twitter.com" : @"x.com";
         for (NSString* site in @[pageSite, otherSite]) {
+            BOOL isPageSite = [site isEqualToString:pageSite];
             NSDictionary<NSString*, NSString*>* values = loginCookiesForSite(cookies, site);
             NSString* authToken = values[@"auth_token"];
             NSString* ct0 = values[@"ct0"];
@@ -380,20 +348,21 @@ static id accountWithUsernameAndUserID(Class accountClass, NSString* username,
             [webView callAsyncJavaScript:kWebLoginScannerJS
                 arguments:@{
                     @"uid": userID,
-                    @"allowLegacyProfile": @([site isEqualToString:pageSite]),
+                    @"isPageSite": @(isPageSite),
+                    @"allowManualFallback": @(self.manualSessionCheckInFlight),
                 }
                 inFrame:nil
                 inContentWorld:WKContentWorld.pageWorld
                 completionHandler:^(id result, __unused NSError* error) {
                     if (self.finished || !self.observedCookieStore || !self.view.window ||
-                        ![loginSiteForHost(webView.URL.host) isEqualToString:pageSite]) {
+                        ![webView.URL isEqual:pageURL]) {
                         [self completeSessionCheckWithMessageKey:@"WEB_LOGIN_SESSION_NOT_READY_MESSAGE"];
                         return;
                     }
                     NSString* username = [result isKindOfClass:[NSString class]] ? result : nil;
                     id existing = [self existingAccountForUserID:userID.longLongValue];
-                    if (!username.length && (!existing || ![site isEqualToString:pageSite])) {
-                        // A new native account needs the real handle. Recheck after hydration.
+                    BOOL useUserID = isPageSite && [result isEqual:@YES];
+                    if (!username.length && !useUserID && !(isPageSite && existing)) {
                         [self completeSessionCheckWithMessageKey:@"WEB_LOGIN_ACCOUNT_NOT_READY_MESSAGE"];
                         return;
                     }
@@ -480,7 +449,8 @@ static id accountWithUsernameAndUserID(Class accountClass, NSString* username,
 
     long long uid = userID.longLongValue;
 
-    id account = accountWithUsernameAndUserID(accountCls, username, uid);
+    // Older web clients may expose the authenticated ID but not the handle.
+    id account = accountWithUsernameAndUserID(accountCls, stringOrEmpty(username), uid);
     if (!account) {
         return nil;
     }
